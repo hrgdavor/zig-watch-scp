@@ -21,6 +21,7 @@
   - [SSH Config Support](#ssh-config-support)
   - [Using with KeePassXC (SSH Agent)](#using-with-keepassxc-ssh-agent)
   - [Color Output Behavior](#color-output-behavior)
+  - [Output Modes](#output-modes)
   - [Lightweight Sync Modes](#lightweight-sync-modes)
   - [Single File Sync Alias (`[file]`)](#single-file-sync-alias-file)
   - [Sync Trigger](#sync-trigger)
@@ -96,23 +97,24 @@ sync -c sync.conf
 
 ### Command Line Options
 
-| Flag                  | Description                                                |
-| --------------------- | ---------------------------------------------------------- |
-| `-c, --config <path>` | Path to config file — use `-c -` to read from **stdin**    |
-| `-w, --watch`         | Enable watch mode (continuous monitoring)                  |
-| `-x, --compress`      | Enable SSH compression                                     |
-| `--color`             | Force ANSI color output even when stdout is not a terminal |
-| `--no-color`          | Disable color output                                       |
-| `--simple-log`        | No ANSI escape codes in progress output                    |
-| `--cleanup`           | Remove remote files not present locally                    |
-| `--dry-run`           | Show what would be synced/removed without making changes   |
-| `--watch-delay <ms>`  | Override watch debounce delay                              |
-| `--exec <cmd>`        | Remote command to run after each sync                      |
-| `--check <hash\       | mtime_size>`                                               | Change detection mode (default: `hash`) |
-| `--no-db`             | Disable checksum database on remote server                 |
-| `--var VARNAME=value` | Set a config variable (repeatable, highest priority)       |
-| `-D VARNAME=value`    | Short form of `--var`                                      |
-| `-h, --help`          | Show help message                                          |
+| Flag                         | Description                                                   |
+| ---------------------------- | ------------------------------------------------------------- |
+| `-c, --config <path>`        | Path to config file — use `-c -` to read from **stdin**       |
+| `-w, --watch`                | Enable watch mode (continuous monitoring)                     |
+| `-x, --compress`             | Enable SSH compression                                        |
+| `--color`                    | Force ANSI color output even when stdout is not a terminal    |
+| `--no-color`                 | Disable color output                                          |
+| `--simple-log`               | Suppress per-file upload progress lines                       |
+| `-v, --verbose`              | Permanent per-file detail (see [Output Modes](#output-modes)) |
+| `--cleanup`                  | Remove remote files not present locally                       |
+| `--dry-run`                  | Show what would be synced/removed without making changes      |
+| `--watch-delay <ms>`         | Override watch debounce delay                                 |
+| `--exec <cmd>`               | Remote command to run after each sync                         |
+| `--check <hash\|mtime_size>` | Change detection: `hash` (default) or `mtime_size`            |
+| `--no-db`                    | Disable checksum database on remote server                    |
+| `--var VARNAME=value`        | Set a config variable (repeatable, highest priority)          |
+| `-D VARNAME=value`           | Short form of `--var`                                         |
+| `-h, --help`                 | Show help message                                             |
 
 **Examples:**
 ```sh
@@ -466,6 +468,37 @@ On Windows, ensure the `OpenSSH Authentication Agent` service is running and Kee
 - Stdout is piped/redirected → colors **off** by default (keeps logs clean).
 - `--color` → force ANSI colors even in a pipe.
 - `--no-color` → disable colors even in a terminal.
+
+### Output Modes
+
+Output has two modes. The mode is chosen from stderr, where all progress is
+written, and needs no flag.
+
+**Compact (default).** When stderr is not a terminal — a script, CI, a tool
+collecting the result, or `2> log.txt` — only final lines are written. Each
+permanent line starts with the local time, one line per event:
+
+```
+[10:08:20] Initial sync completed in 0.04 seconds 1 file/s for ./target/classes.
+[10:08:41] [./target/classes] Synced: com\hrg\ucc\server\core\ServiceInstanceData.class
+```
+
+**Interactive.** When stderr is a terminal, the same final lines are written,
+and the work in progress is shown on a separate transient line that is erased
+and rewritten in place (no scrolling, no repeated headers):
+
+```
+=== Initializing folder: ./target/classes ===        ← rewritten in place
+[10:08:20] Initial sync completed in 0.04 seconds 1 file/s for ./target/classes.
+```
+
+The transient line never reaches the scrollback: a watch event shows
+`Uploading: <file>`, then `Uploading database to <path>...`, and the final
+`[HH:MM:SS] [./target/classes] Synced: <file>` overwrites both. Transient lines
+longer than the terminal line are shortened in the middle.
+
+`-v/--verbose` adds permanent per-file detail (found/up-to-date messages, each
+synced file, watch events) on top of the mode above.
 
 ### Lightweight Sync Modes
 

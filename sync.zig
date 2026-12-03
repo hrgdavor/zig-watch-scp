@@ -7,7 +7,7 @@ const ChecksumDb = @import("src/checksum_db.zig").ChecksumDb;
 const Scanner = @import("src/scanner.zig").Scanner;
 const ssh_worker = @import("src/ssh_worker.zig");
 const local_worker = @import("src/local_worker.zig");
-const ansi = @import("src/ansi.zig");
+const console = @import("src/console.zig");
 const db_loc = @import("src/db_path.zig");
 
 /// Upper bound for reading a checksum database (local or downloaded).
@@ -57,6 +57,24 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
+    // Output is compact by default: scripts, tools and redirected logs get one
+    // line per event. A terminal also gets transient, in-place progress lines
+    // that the next permanent line overwrites.
+    const interactive = std.Io.File.isTty(std.Io.File.stderr(), init.io) catch false;
+    if (interactive) {
+        // Old Windows consoles keep VT processing disabled; without this the
+        // in-place updates would be printed as literal escape sequences.
+        std.Io.File.enableAnsiEscapeCodes(std.Io.File.stderr(), init.io) catch {};
+    }
+    console.setup(init.io, .{
+        .color = config.color,
+        .interactive = interactive,
+    });
+    console.setVerbose(config.verbose);
+    // An error returned from `main` is printed after the function returns;
+    // without this the message would be glued to a transient progress line.
+    defer console.clearTemp();
+
     // Check for standalone create mode
     if (config.create_folder) |create_path| {
         try handleCreateDb(allocator, init.io, &config, create_path);
@@ -104,7 +122,7 @@ pub fn main(init: std.process.Init) !void {
             // continue to SSH part if get/put is requested
         } else if (config.local_copy_workers.len > 0) {
             // Only local copy workers, start them and wait
-            std.debug.print("\nStarting local copy workers...\n", .{});
+            console.line("Starting local copy workers...", .{});
             var threads = try allocator.alloc(std.Thread, local_workers.len);
             defer allocator.free(threads);
 
@@ -117,21 +135,20 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const printer: ansi.Printer = .{ .color_enabled = config.color };
-    std.debug.print("Connecting to {s}@{s}...\n", .{ config.username, config.host });
+    console.note("Connecting to {s}@{s}...", .{ config.username, config.host });
 
     // Connect to SSH
     var ssh = try SshSession.init(allocator, init.io, init.minimal.environ, config.host, config.username, config.password, config.key_path, config.passphrase, config.compress, config.file_mode, config.dir_mode, config.verbose);
     defer ssh.deinit();
 
-    std.debug.print("Connected successfully!\n", .{});
+    console.detail("Connected successfully!", .{});
 
     if (config.get_file) |gf| {
         const remote_path = gf[0];
         const local_path = gf[1];
-        std.debug.print("Downloading {s} to {s}...\n", .{ remote_path, local_path });
+        console.line("Downloading {s} to {s}...", .{ remote_path, local_path });
         try ssh.downloadFile(remote_path, local_path);
-        std.debug.print("Downloaded successfully.\n", .{});
+        console.line("Downloaded successfully.", .{});
         return;
     }
 
@@ -143,13 +160,13 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.lastIndexOfScalar(u8, remote_path, '/')) |last_slash| {
             const remote_dir = remote_path[0..last_slash];
             ssh.createRemoteDir(remote_dir) catch |err| {
-                std.debug.print("Warning: Failed to create remote dir {s}: {s}\n", .{ remote_dir, @errorName(err) });
+                console.warn("Warning: Failed to create remote dir {s}: {s}", .{ remote_dir, @errorName(err) });
             };
         }
 
-        std.debug.print("Uploading {s} to {s}...\n", .{ local_path, remote_path });
+        console.line("Uploading {s} to {s}...", .{ local_path, remote_path });
         try ssh.uploadFile(local_path, remote_path, config.simple_log);
-        std.debug.print("Uploaded successfully.\n", .{});
+        console.line("Uploaded successfully.", .{});
         return;
     }
 
@@ -168,7 +185,9 @@ pub fn main(init: std.process.Init) !void {
 
     var any_changes = false;
     for (config.folders) |*folder| {
-        std.debug.print("\n=== Initializing folder: {s} ===\n", .{folder.local_dir});
+        // Interactive: the header is a transient line that the folder's final
+        // summary overwrites. Compact mode gets only that summary.
+        console.temp("=== Initializing folder: {s} ===", .{folder.local_dir});
 
         // A missing local directory is created instead of aborting the whole
         // run; build output folders (target/classes, dist, ...) regularly do
@@ -189,19 +208,19 @@ pub fn main(init: std.process.Init) !void {
                     defer allocator.free(content);
                     remote_db.deinit();
                     remote_db = try ChecksumDb.deserialize(allocator, content);
-                    std.debug.print("Loaded local database: {s} ({} entries)\n", .{ db_path, remote_db.entries.count() });
+                    console.note("Loaded local database: {s} ({} entries)", .{ db_path, remote_db.entries.count() });
                     if (remote_db.entries.count() == 0) {
-                        std.debug.print("Database {s} is empty; treating the folder as not synced.\n", .{db_path});
+                        console.warn("Database {s} is empty; treating the folder as not synced.", .{db_path});
                     }
                 } else |err| {
                     if (err == error.FileNotFound) {
-                        std.debug.print("No local database found at {s}, starting fresh.\n", .{db_path});
+                        console.note("No local database found at {s}, starting fresh.", .{db_path});
                     } else {
-                        std.debug.print("Warning: cannot read local database {s} ({s}); starting fresh.\n", .{ db_path, @errorName(err) });
+                        console.warn("Warning: cannot read local database {s} ({s}); starting fresh.", .{ db_path, @errorName(err) });
                     }
                 }
             } else {
-                if (config.verbose) std.debug.print("Downloading remote checksum database from {s}...\n", .{db_path});
+                console.detail("Downloading remote checksum database from {s}...", .{db_path});
                 var random_id: u64 = undefined;
                 init.io.random(std.mem.asBytes(&random_id));
                 var tmp_name: [64]u8 = undefined;
@@ -215,17 +234,17 @@ pub fn main(init: std.process.Init) !void {
                         defer allocator.free(content);
                         remote_db.deinit();
                         remote_db = try ChecksumDb.deserialize(allocator, content);
-                        if (config.verbose) std.debug.print("Loaded remote database with {} entries.\n", .{remote_db.entries.count()});
+                        console.detail("Loaded remote database with {} entries.", .{remote_db.entries.count()});
                         if (remote_db.entries.count() == 0) {
-                            std.debug.print("Database {s} is empty; treating the folder as not synced.\n", .{db_path});
+                            console.warn("Database {s} is empty; treating the folder as not synced.", .{db_path});
                         }
                     } else |err| {
-                        std.debug.print("Warning: cannot read downloaded database {s} ({s}); starting fresh.\n", .{ db_path, @errorName(err) });
+                        console.warn("Warning: cannot read downloaded database {s} ({s}); starting fresh.", .{ db_path, @errorName(err) });
                     }
                 } else |err| {
                     ssh_worker.ssh_mutex.unlock(init.io);
                     if (err == error.RemoteFileOpenFailed) {
-                        std.debug.print("No database found on the server at {s}; syncing this folder in full once.\n", .{db_path});
+                        console.note("No database found on the server at {s}; syncing this folder in full once.", .{db_path});
                     } else {
                         remote_db.deinit();
                         if (db_path.len > 0) allocator.free(db_path);
@@ -234,30 +253,34 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
         } else {
-            if (config.verbose) std.debug.print("Skipping database (no_db mode enabled).\n", .{});
+            console.detail("Skipping database (no_db mode enabled).", .{});
         }
 
-        // Perform initial sync with timing
+        // Perform initial sync with timing. The summary is the one permanent
+        // line per folder, in both modes.
         const t0 = std.Io.Timestamp.now(init.io, .boot);
-        if (try ssh_worker.performInitialSync(allocator, init.io, init.minimal.environ, &config, folder, &ssh, &remote_db, db_path, printer)) {
-            any_changes = true;
-        }
+        const synced_files = try ssh_worker.performInitialSync(allocator, init.io, init.minimal.environ, &config, folder, &ssh, &remote_db, db_path);
+        any_changes = any_changes or (synced_files > 0);
         const elapsed_ns = t0.durationTo(std.Io.Timestamp.now(init.io, .boot)).nanoseconds;
-        const sync_duration = @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / @as(f64, @floatFromInt(std.time.ns_per_s));
-        std.debug.print("Initial sync completed in {d:.2} seconds for {s}.\n\n", .{ sync_duration, folder.local_dir });
+        const sync_seconds = @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / @as(f64, @floatFromInt(std.time.ns_per_s));
+        // Sub-second runs would otherwise report a meaningless rate; their
+        // throughput is measured against one second.
+        const files_per_second: u64 = @intFromFloat(@as(f64, @floatFromInt(synced_files)) / @max(sync_seconds, 1.0));
+        console.line(
+            "Initial sync completed in {d:.2} seconds {d} file/s for {s}.",
+            .{ sync_seconds, files_per_second, folder.local_dir },
+        );
 
         // Initialize watcher
         var watcher_inst = try ssh_worker.Watcher.init(allocator, init.io, folder.local_dir, .{
             .backend = config.watch_backend,
             .fsmeta_socket = config.fsmeta_socket,
         });
-        if (config.verbose) {
-            std.debug.print("[{s}] Watch backend {s}: {d} registration(s)\n", .{
-                folder.local_dir,
-                @tagName(config.watch_backend),
-                watcher_inst.watchCount(),
-            });
-        }
+        console.detail("[{s}] Watch backend {s}: {d} registration(s)", .{
+            folder.local_dir,
+            @tagName(config.watch_backend),
+            watcher_inst.watchCount(),
+        });
 
         folder_syncs[folder_syncs_count] = .{
             .folder = folder,
@@ -276,15 +299,15 @@ pub fn main(init: std.process.Init) !void {
     if (config.watch) {
         const watcher_count = folder_syncs_count + local_workers.len;
         // Start watching all folders
-        std.debug.print("\nStarting file watchers for {} folders...\n", .{watcher_count});
-        std.debug.print("Press Ctrl+C to stop.\n\n", .{});
+        console.line("Starting file watchers for {} folders...", .{watcher_count});
+        console.line("Press Ctrl+C to stop.", .{});
 
         // For simplicity, we create a thread for each folder watcher
         var threads = try allocator.alloc(std.Thread, watcher_count);
         defer allocator.free(threads);
 
         for (folder_syncs[0..folder_syncs_count], 0..) |*fs, i| {
-            threads[i] = try std.Thread.spawn(.{}, ssh_worker.watchFolderThread, .{ allocator, init.io, &config, &ssh, fs, printer });
+            threads[i] = try std.Thread.spawn(.{}, ssh_worker.watchFolderThread, .{ allocator, init.io, &config, &ssh, fs });
         }
 
         for (local_workers, 0..) |*lw, i| {
@@ -296,7 +319,7 @@ pub fn main(init: std.process.Init) !void {
             thread.join();
         }
     } else {
-        std.debug.print("\nSync completed. Watch mode not enabled (-w to enable).\n", .{});
+        console.line("Sync completed. Watch mode not enabled (-w to enable).", .{});
     }
 }
 
@@ -306,10 +329,10 @@ pub fn main(init: std.process.Init) !void {
 fn ensureLocalDir(io: std.Io, dir: []const u8) bool {
     const stat = std.Io.Dir.cwd().statFile(io, dir, .{}) catch |err| switch (err) {
         error.FileNotFound => {
-            std.debug.print("[{s}] Local directory does not exist; creating it.\n", .{dir});
+            console.note("[{s}] Local directory does not exist; creating it.", .{dir});
             std.Io.Dir.cwd().createDirPath(io, dir) catch |create_err| {
-                std.debug.print(
-                    "Warning: cannot create local_dir '{s}' ({s}); skipping this folder.\n",
+                console.warn(
+                    "Warning: cannot create local_dir '{s}' ({s}); skipping this folder.",
                     .{ dir, @errorName(create_err) },
                 );
                 return false;
@@ -317,8 +340,8 @@ fn ensureLocalDir(io: std.Io, dir: []const u8) bool {
             return true;
         },
         else => {
-            std.debug.print(
-                "Warning: local_dir '{s}' is not accessible ({s}); skipping this folder.\n",
+            console.warn(
+                "Warning: local_dir '{s}' is not accessible ({s}); skipping this folder.",
                 .{ dir, @errorName(err) },
             );
             return false;
@@ -380,7 +403,7 @@ fn validateDatabaseTargets(allocator: std.mem.Allocator, config: *const Config) 
 }
 
 fn handleCreateDb(allocator: std.mem.Allocator, io: anytype, config: *const Config, folder_path: []const u8) !void {
-    std.debug.print("Creating .scpdb for: {s}\n", .{folder_path});
+    console.line("Creating .scpdb for: {s}", .{folder_path});
 
     var temp_folder = @import("src/config.zig").Folder{
         .scpdb = ".scpdb",
@@ -401,7 +424,7 @@ fn handleCreateDb(allocator: std.mem.Allocator, io: anytype, config: *const Conf
     defer scanner.deinit();
 
     try scanner.scanDirectory();
-    std.debug.print("Found {} files matching patterns.\n", .{scanner.files.items.len});
+    console.detail("Found {} files matching patterns.", .{scanner.files.items.len});
 
     // Create database
     var db = ChecksumDb.init(allocator);
@@ -423,5 +446,5 @@ fn handleCreateDb(allocator: std.mem.Allocator, io: anytype, config: *const Conf
     try db.serialize(&writer.interface);
     try writer.interface.flush();
 
-    std.debug.print("Successfully created {s}\n", .{db_path});
+    console.line("Successfully created {s}", .{db_path});
 }

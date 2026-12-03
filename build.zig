@@ -149,7 +149,7 @@ pub fn build(b: *std.Build) void {
     stats_step.dependOn(&stats_exe.step);
 
     const test_step = b.step("test", "Run unit tests");
-    for ([_][]const u8{ "src/config_test.zig", "src/glob_test.zig", "src/db_path_test.zig" }) |test_path| {
+    for ([_][]const u8{ "src/config_test.zig", "src/glob_test.zig", "src/db_path_test.zig", "src/console.zig" }) |test_path| {
         const test_exe = b.addTest(.{
             .name = std.fs.path.stem(test_path),
             .root_module = b.createModule(.{
@@ -158,6 +158,8 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        // src/console.zig uses libc's localtime for the timestamp prefix.
+        test_exe.root_module.link_libc = true;
         test_exe.root_module.addOptions("config", build_opts);
         const run_test = b.addRunArtifact(test_exe);
         test_step.dependOn(&run_test.step);

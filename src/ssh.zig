@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("c");
 const path_util = @import("path_util.zig");
+const console = @import("console.zig");
 
 pub const SshSession = struct {
     session: *c.LIBSSH2_SESSION,
@@ -538,18 +539,12 @@ pub const SshSession = struct {
             }
             total_written += bytes_read;
 
-            // Print progress every 1MB
-            if (total_written - last_progress > 1024 * 1024) {
-                if (simple_log) {
-                    std.debug.print("  Progress: {} / {} bytes ({}%)\n", .{ total_written, size, (total_written * 100) / size });
-                } else {
-                    std.debug.print("  Progress: {} / {} bytes ({}%)\r", .{ total_written, size, (total_written * 100) / size });
-                }
+            // Large-file progress: a transient line in interactive mode, and
+            // nothing at all for scripts and piped logs.
+            if (!simple_log and total_written - last_progress > 1024 * 1024) {
+                console.temp("  {s}: {d}%", .{ remote_path, (total_written * 100) / size });
                 last_progress = total_written;
             }
-        }
-        if (size > 1024 * 1024 and !simple_log) {
-            std.debug.print("\n", .{});
         }
 
         // The remote file is only complete once the handle is closed, and a

@@ -11,6 +11,7 @@ const FileEntry = @import("scanner.zig").FileEntry;
 pub const Watcher = @import("watcher.zig").Watcher;
 const checksum_db = @import("checksum_db.zig");
 const ansi = @import("ansi.zig");
+const console = @import("console.zig");
 
 pub var ssh_mutex = std.Io.Mutex.init;
 
@@ -29,6 +30,8 @@ pub const FolderSync = struct {
     watcher: Watcher,
 };
 
+/// Bring one folder in sync with the server and return how many files were
+/// transferred (or, in a dry run, how many would have been).
 pub fn performInitialSync(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -38,14 +41,13 @@ pub fn performInitialSync(
     ssh: *SshSession,
     remote_db: *ChecksumDb,
     remote_db_path: []const u8,
-    printer: ansi.Printer,
-) !bool {
+) !usize {
     var scanner = Scanner.init(allocator, io, config, folder);
     defer scanner.deinit();
     const db_rels = db_loc.relPathsInTree(allocator, io, config.folders, folder) catch &[_][]const u8{};
     defer db_loc.freeRelPaths(allocator, db_rels);
     try scanner.scanDirectory();
-    if (config.verbose) std.debug.print("Found {} local files.\n", .{scanner.files.items.len});
+    console.detail("[{s}] Found {} local files.", .{ folder.local_dir, scanner.files.items.len });
 
     // An empty local tree says nothing about what is on the server: it may be a
     // build folder that has not been populated yet, or a mistyped working
@@ -66,26 +68,31 @@ pub fn performInitialSync(
 
     if (changed_files.items.len == 0) {
         if (scanner.files.items.len == 0) {
-            std.debug.print(
-                "[{s}] No local files found; leaving the checksum database untouched.\n",
+            console.line(
+                "[{s}] No local files found; leaving the checksum database untouched.",
                 .{folder.local_dir},
             );
         }
         if (pruned > 0 and !config.dry_run and !folder.no_db) {
             saveDatabaseLocked(allocator, io, config, folder, remote_db, ssh, remote_db_path, config.verbose) catch |err| {
-                std.debug.print("Warning: could not persist pruned database: {s}\n", .{@errorName(err)});
+                console.warn("Warning: could not persist pruned database: {s}", .{@errorName(err)});
             };
         }
-        if (config.verbose) std.debug.print("Folder {s} is up to date!\n", .{folder.local_dir});
-        return false;
+        console.detail("[{s}] Folder is up to date.", .{folder.local_dir});
+        return 0;
     }
 
-    std.debug.print("Uploading {} changed files for {s}...\n", .{ changed_files.items.len, folder.local_dir });
+    console.detail(
+        "[{s}] Uploading {} changed files...",
+        .{ folder.local_dir, changed_files.items.len },
+    );
 
     // Files whose upload could not be completed must not enter the database,
     // otherwise the next run would consider them synced and skip them.
     var failed_uploads = std.StringHashMap(void).init(allocator);
     defer failed_uploads.deinit();
+
+    var transferred: usize = 0;
 
     // Parallel transfers are safe because the vendored libssh2 crypto.c locks
     // the mbedTLS backend's process-global RNG, and SshSession.init serializes
@@ -96,11 +103,12 @@ pub fn performInitialSync(
         var last_checkpoint_ns = std.Io.Timestamp.now(io, .boot).nanoseconds;
         for (changed_files.items, 1..) |entry, i| {
             if (config.dry_run) {
-                std.debug.print("[{}/{}] Dry-run: Would sync: {s}\n", .{ i, changed_files.items.len, entry.path });
+                console.line("[{d}/{d}] Dry-run: Would sync: {s}", .{ i, changed_files.items.len, entry.path });
+                transferred += 1;
                 continue;
             }
 
-            std.debug.print("[{}/{}] Syncing: {s}\n", .{ i, changed_files.items.len, entry.path });
+            console.temp("[{d}/{d}] Syncing: {s}", .{ i, changed_files.items.len, entry.path });
             syncFile(allocator, config, folder, ssh, entry.path) catch |err| switch (err) {
                 error.UploadIncomplete, error.UploadCloseFailed => {
                     failed_uploads.put(entry.path, {}) catch {};
@@ -109,13 +117,14 @@ pub fn performInitialSync(
                 else => return err,
             };
             try remote_db.put(entry.path, entry.checksum, entry.mtime, entry.size);
-            printer.printc(.yellow, "[{}/{}] Synced: {s}\n", .{ i, changed_files.items.len, entry.path });
+            transferred += 1;
+            console.detail("[{d}/{d}] Synced: {s}", .{ i, changed_files.items.len, entry.path });
 
             if (!folder.no_db) {
                 const now = std.Io.Timestamp.now(io, .boot).nanoseconds;
                 if (now - last_checkpoint_ns >= @as(i128, checkpoint_interval_ns)) {
                     saveDatabase(allocator, io, config, folder, remote_db, ssh, remote_db_path, config.verbose) catch |err| {
-                        std.debug.print("Warning: database checkpoint failed: {s}\n", .{@errorName(err)});
+                        console.warn("Warning: database checkpoint failed: {s}", .{@errorName(err)});
                     };
                     last_checkpoint_ns = now;
                 }
@@ -140,7 +149,6 @@ pub fn performInitialSync(
             .has_error = false,
             .failed = &failed_uploads,
             .stop_checkpoint = &stop_checkpoint,
-            .printer = printer,
         };
 
         const threads = try allocator.alloc(std.Thread, num_threads);
@@ -173,6 +181,7 @@ pub fn performInitialSync(
         if (work_ctx.has_error) {
             return error.UploadFailed;
         }
+        transferred = work_ctx.completed;
     }
 
     if (!config.dry_run) {
@@ -205,11 +214,11 @@ pub fn performInitialSync(
 
     if (config.exec_cmd) |cmd| {
         if (config.dry_run) {
-            std.debug.print("Dry-run: Would execute remote command after initial sync: {s}\n", .{cmd});
+            console.line("Dry-run: Would execute remote command after initial sync: {s}", .{cmd});
         } else {
-            std.debug.print("Executing remote command after initial sync: {s}\n", .{cmd});
+            console.detail("Executing remote command after initial sync: {s}", .{cmd});
             ssh.exec(cmd) catch |err| {
-                std.debug.print("Warning: Failed to execute remote command: {s}\n", .{@errorName(err)});
+                console.warn("Warning: Failed to execute remote command: {s}", .{@errorName(err)});
             };
         }
     }
@@ -217,7 +226,7 @@ pub fn performInitialSync(
     try performSyncTrigger(allocator, config, folder, ssh);
     try performVersionFileUpload(allocator, io, config, folder, ssh);
 
-    return true;
+    return transferred;
 }
 
 pub fn performCleanup(
@@ -228,7 +237,7 @@ pub fn performCleanup(
     local_files: *std.StringHashMap(void),
     db_rels: []const []const u8,
 ) !void {
-    std.debug.print("Cleanup: Checking remote files for {s}...\n", .{folder.remote_dir});
+    console.detail("Cleanup: Checking remote files for {s}...", .{folder.remote_dir});
     const remote_files = try ssh.listRemoteFilesRecursive(allocator, folder.remote_dir);
     defer {
         for (remote_files) |f| allocator.free(f);
@@ -253,9 +262,9 @@ pub fn performCleanup(
                 // If it matches patterns but isn't in local_files, delete it
                 if (!local_files.contains(rel_path)) {
                     if (config.dry_run) {
-                        std.debug.print("Cleanup: Dry-run: Would remove remote file {s}\n", .{remote_full_path});
+                        console.line("Cleanup: Dry-run: Would remove remote file {s}", .{remote_full_path});
                     } else {
-                        std.debug.print("Cleanup: Removing remote file {s}\n", .{remote_full_path});
+                        console.line("Cleanup: Removing remote file {s}", .{remote_full_path});
                         try ssh.removeRemoteFile(remote_full_path);
                     }
                     removed_count += 1;
@@ -264,9 +273,9 @@ pub fn performCleanup(
         }
     }
     if (removed_count > 0) {
-        std.debug.print("Cleanup: Removed {} orphaned files.\n", .{removed_count});
+        console.line("Cleanup: Removed {} orphaned files.", .{removed_count});
     } else {
-        std.debug.print("Cleanup: No orphaned files found.\n", .{});
+        console.detail("Cleanup: No orphaned files found.", .{});
     }
 }
 
@@ -288,7 +297,6 @@ pub const WorkContext = struct {
     /// Files whose transfer did not complete; kept out of the database.
     failed: *std.StringHashMap(void),
     stop_checkpoint: *std.atomic.Value(bool),
-    printer: ansi.Printer,
 };
 
 pub fn uploadWorker(ctx: *WorkContext) void {
@@ -312,7 +320,7 @@ pub fn uploadWorker(ctx: *WorkContext) void {
         ctx.config.dir_mode,
         ctx.config.verbose,
     ) catch |err| {
-        std.debug.print("Worker failed to connect: {s}\n", .{@errorName(err)});
+        console.err("Worker failed to connect: {s}", .{@errorName(err)});
         ctx.mutex.lock(ctx.io) catch {};
         ctx.has_error = true;
         ctx.mutex.unlock(ctx.io);
@@ -332,8 +340,9 @@ pub fn uploadWorker(ctx: *WorkContext) void {
         const entry = ctx.files[index];
 
         if (ctx.config.dry_run) {
-            std.debug.print("[{}/{}] Dry-run: Would sync: {s}\n", .{ index + 1, ctx.total, entry.path });
+            console.line("[{d}/{d}] Dry-run: Would sync: {s}", .{ index + 1, ctx.total, entry.path });
         } else {
+            console.temp("[{d}/{d}] Syncing: {s}", .{ index + 1, ctx.total, entry.path });
             syncFile(ctx.allocator, ctx.config, ctx.folder, &local_ssh.?, entry.path) catch |err| switch (err) {
                 error.UploadIncomplete, error.UploadCloseFailed => {
                     ctx.mutex.lock(ctx.io) catch {};
@@ -342,7 +351,7 @@ pub fn uploadWorker(ctx: *WorkContext) void {
                     continue;
                 },
                 else => {
-                    std.debug.print("Upload failed for {s}: {s}\n", .{ entry.path, @errorName(err) });
+                    console.err("Upload failed for {s}: {s}", .{ entry.path, @errorName(err) });
                     ctx.mutex.lock(ctx.io) catch {};
                     ctx.has_error = true;
                     ctx.mutex.unlock(ctx.io);
@@ -360,7 +369,7 @@ pub fn uploadWorker(ctx: *WorkContext) void {
         const total = ctx.total;
         ctx.mutex.unlock(ctx.io);
 
-        ctx.printer.printc(.yellow, "[{}/{}] Synced: {s}\n", .{ completed, total, entry.path });
+        console.detail("[{d}/{d}] Synced: {s}", .{ completed, total, entry.path });
     }
 }
 
@@ -415,7 +424,7 @@ fn checkpointWorker(ctx: *WorkContext) void {
         if (now - last_save_ns < @as(i128, checkpoint_interval_ns)) continue;
 
         checkpointOnce(ctx, &saved_completed) catch |err| {
-            std.debug.print("Warning: database checkpoint failed: {s}\n", .{@errorName(err)});
+            console.warn("Warning: database checkpoint failed: {s}", .{@errorName(err)});
             continue;
         };
         last_save_ns = now;
@@ -444,7 +453,7 @@ pub fn syncFile(
     if (std.mem.lastIndexOfScalar(u8, remote_path, '/')) |last_slash| {
         const remote_dir = remote_path[0..last_slash];
         ssh.createRemoteDir(remote_dir) catch |err| {
-            std.debug.print("Warning: Failed to create remote dir {s}: {s}\n", .{ remote_dir, @errorName(err) });
+            console.warn("Warning: Failed to create remote dir {s}: {s}", .{ remote_dir, @errorName(err) });
         };
     }
 
@@ -458,7 +467,6 @@ pub fn watchFolderThread(
     config: *const Config,
     ssh: *SshSession,
     fs: *FolderSync,
-    printer: ansi.Printer,
 ) void {
     var pending_syncs = std.StringHashMap(i64).init(allocator);
     defer {
@@ -479,15 +487,13 @@ pub fn watchFolderThread(
         // 1. Collect and merge new events
         while (true) {
             const event = fs.watcher.nextEvent() catch |err| {
-                std.debug.print("Watcher error in {s}: {}\n", .{ fs.folder.local_dir, err });
+                console.err("Watcher error in {s}: {s}", .{ fs.folder.local_dir, @errorName(err) });
                 break;
             } orelse break;
 
             defer allocator.free(event.path);
 
-            if (config.verbose) {
-                std.debug.print("[{s}] event {s}: {s}\n", .{ fs.folder.local_dir, @tagName(event.kind), event.path });
-            }
+            console.detail("[{s}] event {s}: {s}", .{ fs.folder.local_dir, @tagName(event.kind), event.path });
 
             if (event.kind == .created or event.kind == .modified) {
                 if (!shouldSyncFile(event.path, fs.folder, fs.db_rels)) continue;
@@ -497,7 +503,10 @@ pub fn watchFolderThread(
                 if (pending_syncs.getEntry(event.path)) |entry| {
                     entry.value_ptr.* = target_time;
                 } else {
-                    //                    std.debug.print("[{s}] Change detected (will sync after {}ms): {s}\n", .{ fs.folder.local_dir, config.watch_delay_ms, event.path });
+                    console.detail(
+                        "[{s}] Change detected (will sync after {}ms): {s}",
+                        .{ fs.folder.local_dir, config.watch_delay_ms, event.path },
+                    );
                     const path_copy = allocator.dupe(u8, event.path) catch continue;
                     pending_syncs.put(path_copy, target_time) catch {
                         allocator.free(path_copy);
@@ -519,8 +528,8 @@ pub fn watchFolderThread(
         for (ready_paths.items) |rel_path| {
             _ = pending_syncs.remove(rel_path);
 
-            processReadySync(allocator, io, config, ssh, fs, rel_path, printer) catch |err| {
-                std.debug.print("Error syncing {s}: {}\n", .{ rel_path, err });
+            processReadySync(allocator, io, config, ssh, fs, rel_path) catch |err| {
+                console.err("Error syncing {s}: {s}", .{ rel_path, @errorName(err) });
             };
 
             allocator.free(rel_path);
@@ -536,7 +545,6 @@ pub fn processReadySync(
     ssh: *SshSession,
     fs: *FolderSync,
     rel_path: []const u8,
-    printer: ansi.Printer,
 ) !void {
     // The database file is metadata; uploading it would corrupt the remote
     // database (and, with `local_db`, would leak it into the synced tree).
@@ -607,7 +615,7 @@ pub fn processReadySync(
     }
 
     if (!is_changed) {
-        std.debug.print("[{s}] No change detected: {s}\n", .{ fs.folder.local_dir, rel_path });
+        console.note("[{s}] No change detected: {s}", .{ fs.folder.local_dir, rel_path });
         return;
     }
 
@@ -615,13 +623,13 @@ pub fn processReadySync(
         checksum = try checksum_db.calculateFileChecksum(allocator, io, local_path, is_text);
     }
 
-    std.debug.print("[{s}] Uploading: {s}\n", .{ fs.folder.local_dir, rel_path });
+    console.temp("[{s}] Uploading: {s}", .{ fs.folder.local_dir, rel_path });
 
     try ssh_mutex.lock(io);
     defer ssh_mutex.unlock(io);
 
     if (config.dry_run) {
-        std.debug.print("[{s}] Dry-run: Would upload: {s}\n", .{ fs.folder.local_dir, rel_path });
+        console.line("[{s}] Dry-run: Would upload: {s}", .{ fs.folder.local_dir, rel_path });
     } else {
         try syncFile(allocator, config, fs.folder, ssh, rel_path);
 
@@ -637,11 +645,11 @@ pub fn processReadySync(
 
     if (config.exec_cmd) |cmd| {
         if (config.dry_run) {
-            std.debug.print("[{s}] Dry-run: Would execute remote command: {s}\n", .{ fs.folder.local_dir, cmd });
+            console.line("[{s}] Dry-run: Would execute remote command: {s}", .{ fs.folder.local_dir, cmd });
         } else {
-            std.debug.print("[{s}] Executing remote command: {s}\n", .{ fs.folder.local_dir, cmd });
+            console.detail("[{s}] Executing remote command: {s}", .{ fs.folder.local_dir, cmd });
             ssh.exec(cmd) catch |err| {
-                std.debug.print("Warning: Failed to execute remote command: {s}\n", .{@errorName(err)});
+                console.warn("Warning: Failed to execute remote command: {s}", .{@errorName(err)});
             };
         }
     }
@@ -649,7 +657,9 @@ pub fn processReadySync(
     try performSyncTrigger(allocator, config, fs.folder, ssh);
     try performVersionFileUpload(allocator, io, config, fs.folder, ssh);
 
-    printer.printc(.yellow, "[{s}] Synced: {s}\n\n", .{ fs.folder.local_dir, rel_path });
+    // The one permanent line for this change: it replaces the transient
+    // "Uploading" (and database) lines above.
+    console.linec(.yellow, "[{s}] Synced: {s}", .{ fs.folder.local_dir, rel_path });
 }
 
 pub fn shouldSyncFile(path: []const u8, folder: *const Folder, db_rels: []const []const u8) bool {
@@ -678,20 +688,20 @@ pub fn performSyncTrigger(
 
     if (folder.trigger_from) |trigger_from| {
         if (config.dry_run) {
-            std.debug.print("[{s}] Dry-run: Would copy trigger file: {s} -> {s}\n", .{ folder.local_dir, trigger_from, trigger_to });
+            console.line("[{s}] Dry-run: Would copy trigger file: {s} -> {s}", .{ folder.local_dir, trigger_from, trigger_to });
         } else {
-            std.debug.print("[{s}] Copying trigger file: {s} -> {s}\n", .{ folder.local_dir, trigger_from, trigger_to });
+            console.detail("[{s}] Copying trigger file: {s} -> {s}", .{ folder.local_dir, trigger_from, trigger_to });
             ssh.uploadFile(trigger_from, trigger_to, config.simple_log) catch |err| {
-                std.debug.print("Warning: Failed to copy trigger file: {s}\n", .{@errorName(err)});
+                console.warn("Warning: Failed to copy trigger file: {s}", .{@errorName(err)});
             };
         }
     } else {
         if (config.dry_run) {
-            std.debug.print("[{s}] Dry-run: Would write empty trigger file: {s}\n", .{ folder.local_dir, trigger_to });
+            console.line("[{s}] Dry-run: Would write empty trigger file: {s}", .{ folder.local_dir, trigger_to });
         } else {
-            std.debug.print("[{s}] Writing empty trigger file: {s}\n", .{ folder.local_dir, trigger_to });
+            console.detail("[{s}] Writing empty trigger file: {s}", .{ folder.local_dir, trigger_to });
             ssh.uploadBuffer(&[_]u8{}, trigger_to, config.simple_log) catch |err| {
-                std.debug.print("Warning: Failed to write empty trigger file: {s}\n", .{@errorName(err)});
+                console.warn("Warning: Failed to write empty trigger file: {s}", .{@errorName(err)});
             };
         }
     }
@@ -712,7 +722,7 @@ pub fn performVersionFileUpload(
     const version_to = v_to orelse return;
 
     const template_content = std.Io.Dir.cwd().readFileAlloc(io, version_from, allocator, std.Io.Limit.limited(1024 * 1024)) catch |err| {
-        std.debug.print("Warning: Failed to read version template {s}: {s}\n", .{ version_from, @errorName(err) });
+        console.warn("Warning: Failed to read version template {s}: {s}", .{ version_from, @errorName(err) });
         return;
     };
     defer allocator.free(template_content);
@@ -867,20 +877,20 @@ pub fn performVersionFileUpload(
 
     if (folder) |f| {
         if (config.dry_run) {
-            std.debug.print("[{s}] Dry-run: Would upload version file: {s} -> {s} (ts={})\n", .{ f.local_dir, version_from, version_to, now_secs });
+            console.line("[{s}] Dry-run: Would upload version file: {s} -> {s} (ts={})", .{ f.local_dir, version_from, version_to, now_secs });
         } else {
-            std.debug.print("[{s}] Uploading version file: {s} -> {s} (ts={})\n", .{ f.local_dir, version_from, version_to, now_secs });
+            console.detail("[{s}] Uploading version file: {s} -> {s} (ts={})", .{ f.local_dir, version_from, version_to, now_secs });
             ssh.uploadBuffer(result.items, version_to, config.simple_log) catch |err| {
-                std.debug.print("Warning: Failed to upload version file: {s}\n", .{@errorName(err)});
+                console.warn("Warning: Failed to upload version file: {s}", .{@errorName(err)});
             };
         }
     } else {
         if (config.dry_run) {
-            std.debug.print("Dry-run: Would upload global version file: {s} -> {s} (ts={})\n", .{ version_from, version_to, now_secs });
+            console.line("Dry-run: Would upload global version file: {s} -> {s} (ts={})", .{ version_from, version_to, now_secs });
         } else {
-            std.debug.print("Uploading global version file: {s} -> {s} (ts={})\n", .{ version_from, version_to, now_secs });
+            console.detail("Uploading global version file: {s} -> {s} (ts={})", .{ version_from, version_to, now_secs });
             ssh.uploadBuffer(result.items, version_to, config.simple_log) catch |err| {
-                std.debug.print("Warning: Failed to upload version file: {s}\n", .{@errorName(err)});
+                console.warn("Warning: Failed to upload version file: {s}", .{@errorName(err)});
             };
         }
     }
@@ -947,7 +957,7 @@ fn saveDatabaseData(
     if (data.len == 0) return;
 
     if (folder.local_db) {
-        if (announce) std.debug.print("[{s}] Saving database locally to {s}...\n", .{ folder.local_dir, db_path });
+        if (announce) console.temp("[{s}] Saving database locally to {s}...", .{ folder.local_dir, db_path });
         std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path) orelse ".") catch {};
 
         // Write a sibling temp file first so a crash cannot truncate the
@@ -965,7 +975,7 @@ fn saveDatabaseData(
         }
         try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), db_path, io);
     } else {
-        if (announce) std.debug.print("[{s}] Uploading database to {s}...\n", .{ folder.local_dir, db_path });
+        if (announce) console.temp("[{s}] Uploading database to {s}...", .{ folder.local_dir, db_path });
 
         // A custom database path may point at a directory that does not exist
         // yet (e.g. `scpdb = /var/lib/sync/app.scpdb`).
@@ -981,7 +991,7 @@ fn saveDatabaseData(
 
         try ssh.uploadBuffer(data, tmp_path, config.simple_log);
         ssh.renameRemoteFile(tmp_path, db_path) catch |err| {
-            std.debug.print("Warning: database rename failed ({s}); writing directly to {s}\n", .{ @errorName(err), db_path });
+            console.warn("Warning: database rename failed ({s}); writing directly to {s}", .{ @errorName(err), db_path });
             try ssh.uploadBuffer(data, db_path, config.simple_log);
         };
     }

@@ -424,7 +424,8 @@ pub const Config = struct {
             \\  -c, --config <file>       Path to configuration file (use '-' to read from stdin)
             \\  -x, --compress            Enable SSH compression
             \\      --color               Force color output even when stdout is piped or redirected
-            \\      --simple-log          Simple logging (no escape codes)
+            \\      --simple-log          Suppress per-file upload progress lines
+            \\  -v, --verbose             Permanent per-file detail in the log
             \\      --cleanup             Remove remote files not present locally
             \\      --watch-delay <ms>    Delay before syncing after change (default: 200)
             \\      --exec <cmd>          Remote command to run after sync

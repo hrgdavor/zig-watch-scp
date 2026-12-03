@@ -10,6 +10,7 @@ const Scanner = @import("scanner.zig").Scanner;
 const ChecksumDb = @import("checksum_db.zig").ChecksumDb;
 const checksum_utils = @import("checksum_db.zig");
 const ansi = @import("ansi.zig");
+const console = @import("console.zig");
 
 pub const LocalSourceSync = struct {
     source: *const LocalSource,
@@ -41,7 +42,6 @@ pub const LocalCopyWorker = struct {
     lw_config: *const LocalCopyWorkerConfig,
     source_syncs: []LocalSourceSync,
     checksum_db: ChecksumDb,
-    printer: ansi.Printer,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: *const Config, lw_config: *const LocalCopyWorkerConfig) !LocalCopyWorker {
         var sources = try allocator.alloc(LocalSourceSync, lw_config.sources.len);
@@ -61,7 +61,6 @@ pub const LocalCopyWorker = struct {
             .lw_config = lw_config,
             .source_syncs = sources,
             .checksum_db = ChecksumDb.init(allocator),
-            .printer = .{ .color_enabled = config.color },
         };
     }
 
@@ -72,13 +71,16 @@ pub const LocalCopyWorker = struct {
     }
 
     pub fn performInitialSync(self: *LocalCopyWorker) !void {
-        std.debug.print("LocalCopyWorker: Initial sync to {s}\n", .{self.lw_config.dest_dir});
+        const started = std.Io.Timestamp.now(self.io, .boot);
+        console.temp("Local copy: initial sync to {s}", .{self.lw_config.dest_dir});
 
         // Ensure destination exists
         try std.Io.Dir.cwd().createDirPath(self.io, self.lw_config.dest_dir);
 
+        var copied: usize = 0;
+
         for (self.lw_config.sources) |*source| {
-            std.debug.print("  Source: {s}\n", .{source.local_dir});
+            console.detail("  Source: {s}", .{source.local_dir});
 
             var iter_dir = try std.Io.Dir.cwd().openDir(self.io, source.local_dir, .{ .iterate = true });
             defer iter_dir.close(self.io);
@@ -118,12 +120,22 @@ pub const LocalCopyWorker = struct {
                     }
 
                     if (!skip) {
-                        try self.copyFile(source.local_dir, entry.path);
+                        try self.copyFile(source.local_dir, entry.path, false);
+                        copied += 1;
                     }
                     try self.checksum_db.put(entry.path, hash, mtime, stat.size);
                 }
             }
         }
+
+        // One permanent summary line per worker, mirroring a folder's
+        // "Initial sync completed" line.
+        const elapsed_ns = started.durationTo(std.Io.Timestamp.now(self.io, .boot)).nanoseconds;
+        const seconds = @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / @as(f64, @floatFromInt(std.time.ns_per_s));
+        console.line(
+            "Local copy completed in {d:.2} seconds ({} file(s) copied) to {s}.",
+            .{ seconds, copied, self.lw_config.dest_dir },
+        );
     }
 
     pub fn shouldCopyFile(self: *LocalCopyWorker, rel_path: []const u8, source: *const LocalSource) bool {
@@ -140,7 +152,7 @@ pub const LocalCopyWorker = struct {
         return true;
     }
 
-    pub fn copyFile(self: *LocalCopyWorker, source_dir: []const u8, rel_path: []const u8) !void {
+    pub fn copyFile(self: *LocalCopyWorker, source_dir: []const u8, rel_path: []const u8, announce: bool) !void {
         const full_source = try std.fs.path.join(self.allocator, &[_][]const u8{ source_dir, rel_path });
         defer self.allocator.free(full_source);
 
@@ -154,7 +166,12 @@ pub const LocalCopyWorker = struct {
 
         // Copy file
         try std.Io.Dir.cwd().copyFile(full_source, std.Io.Dir.cwd(), full_dest, self.io, .{});
-        self.printer.printc(.yellow, "  Copied: {s}\n", .{rel_path});
+        if (announce) {
+            // Watch mode: one permanent line per copied file.
+            console.linec(.yellow, "[{s}] Copied: {s}", .{ self.lw_config.dest_dir, rel_path });
+        } else {
+            console.temp("[{s}] Copying: {s}", .{ self.lw_config.dest_dir, rel_path });
+        }
     }
 };
 
@@ -180,15 +197,13 @@ pub fn watchLocalCopyThread(lw: *LocalCopyWorker) void {
 
             while (true) {
                 const event = ss.watcher.nextEvent() catch |err| {
-                    std.debug.print("LocalWatcher error in {s}: {}\n", .{ ss.source.local_dir, err });
+                    console.err("LocalWatcher error in {s}: {s}", .{ ss.source.local_dir, @errorName(err) });
                     break;
                 } orelse break;
 
                 defer allocator.free(event.path);
 
-                if (config.verbose) {
-                    std.debug.print("LocalWatcher event {s}: {s}\n", .{ @tagName(event.kind), event.path });
-                }
+                console.detail("LocalWatcher event {s}: {s}", .{ @tagName(event.kind), event.path });
 
                 if (event.kind == .created or event.kind == .modified) {
                     if (!lw.shouldCopyFile(event.path, ss.source)) continue;
@@ -232,7 +247,7 @@ pub fn watchLocalCopyThread(lw: *LocalCopyWorker) void {
                     // Check if actually a file and get mtime
                     const stat = std.Io.Dir.cwd().statFile(lw.io, combined_path, .{}) catch |err| {
                         if (err != error.FileNotFound) {
-                            std.debug.print("Error stating file {s}: {}\n", .{ rel_path, err });
+                            console.err("Error stating file {s}: {s}", .{ rel_path, @errorName(err) });
                         }
                         break;
                     };
@@ -240,7 +255,7 @@ pub fn watchLocalCopyThread(lw: *LocalCopyWorker) void {
                         const full_dest = std.fs.path.join(allocator, &[_][]const u8{ lw.lw_config.dest_dir, rel_path }) catch break;
                         defer allocator.free(full_dest);
                         std.Io.Dir.cwd().createDirPath(lw.io, full_dest) catch |err| {
-                            std.debug.print("Error creating directory {s}: {}\n", .{ full_dest, err });
+                            console.err("Error creating directory {s}: {s}", .{ full_dest, @errorName(err) });
                         };
                         break;
                     }
@@ -250,12 +265,12 @@ pub fn watchLocalCopyThread(lw: *LocalCopyWorker) void {
                     // Check hash before copying
                     const is_text = checksum_utils.isTextFile(rel_path, config.text_extensions);
                     const hash = checksum_utils.calculateFileChecksum(allocator, lw.io, combined_path, is_text) catch |err| {
-                        std.debug.print("Error calculating hash for {s}: {}\n", .{ rel_path, err });
+                        console.err("Error calculating hash for {s}: {s}", .{ rel_path, @errorName(err) });
                         break;
                     };
 
                     const full_dest = std.fs.path.join(allocator, &[_][]const u8{ lw.lw_config.dest_dir, rel_path }) catch |err| {
-                        std.debug.print("Error joining path for {s}: {}\n", .{ rel_path, err });
+                        console.err("Error joining path for {s}: {s}", .{ rel_path, @errorName(err) });
                         break;
                     };
                     defer allocator.free(full_dest);
@@ -278,8 +293,8 @@ pub fn watchLocalCopyThread(lw: *LocalCopyWorker) void {
                     }
 
                     if (!skip) {
-                        lw.copyFile(ss.source.local_dir, rel_path) catch |err| {
-                            std.debug.print("Error copying {s}: {}\n", .{ rel_path, err });
+                        lw.copyFile(ss.source.local_dir, rel_path, true) catch |err| {
+                            console.err("Error copying {s}: {s}", .{ rel_path, @errorName(err) });
                         };
                     }
                     lw.checksum_db.put(rel_path, hash, mtime, stat.size) catch {};
