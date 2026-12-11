@@ -105,7 +105,7 @@ sync -c sync.conf
 | `--color`                    | Force ANSI color output even when stdout is not a terminal    |
 | `--no-color`                 | Disable color output                                          |
 | `--simple-log`               | Suppress per-file upload progress lines                       |
-| `-v, --verbose`              | Permanent per-file detail (see [Output Modes](#output-modes)) |
+| `-v, --verbose`              | Extra permanent detail (counts, up-to-date, watch events)     |
 | `--cleanup`                  | Remove remote files not present locally                       |
 | `--dry-run`                  | Show what would be synced/removed without making changes      |
 | `--watch-delay <ms>`         | Override watch debounce delay                                 |
@@ -242,6 +242,14 @@ database.
 A missing `local_dir` is created before the sync instead of aborting the run, so
 build-output folders can be listed before they exist. Files deleted locally are
 dropped from the database on the next run (no `--cleanup` needed for that).
+
+When a database is present and nothing needs uploading, the run shows the direct
+children (one directory level) of both `local_dir` and `remote_dir` on the
+transient progress line — permanently with `-v` — and warns when one side holds
+only hidden entries. This catches the common trap that `rm *` / `del *` never
+match dotfiles: a `.scpdb` survives "delete everything", the database keeps
+listing files that are gone, and the sync correctly reports nothing to do.
+Delete the database (or run with `no_db=true`) to force a full re-upload.
 
 ### Watcher Backends
 
@@ -476,9 +484,12 @@ written, and needs no flag.
 
 **Compact (default).** When stderr is not a terminal — a script, CI, a tool
 collecting the result, or `2> log.txt` — only final lines are written. Each
-permanent line starts with the local time, one line per event:
+permanent line starts with the local time, one line per event. Every uploaded
+file gets its own permanent yellow line, so the log always says what was
+transferred:
 
 ```
+[10:07:58] [1/2] Synced: core/ServiceInstanceData.class
 [10:08:20] Initial sync completed in 0.04 seconds 1 file/s for ./target/classes.
 [10:08:41] [./target/classes] Synced: com\hrg\ucc\server\core\ServiceInstanceData.class
 ```
@@ -489,16 +500,23 @@ and rewritten in place (no scrolling, no repeated headers):
 
 ```
 === Initializing folder: ./target/classes ===        ← rewritten in place
+[10:08:19] [1/2] Syncing: core/ServiceInstanceData.class  ← transient, erased
+[10:08:20] [1/2] Synced: core/ServiceInstanceData.class
 [10:08:20] Initial sync completed in 0.04 seconds 1 file/s for ./target/classes.
 ```
 
-The transient line never reaches the scrollback: a watch event shows
-`Uploading: <file>`, then `Uploading database to <path>...`, and the final
-`[HH:MM:SS] [./target/classes] Synced: <file>` overwrites both. Transient lines
-longer than the terminal line are shortened in the middle.
+The transient line never reaches the scrollback: the initial sync shows
+`[i/n] Syncing: <file>` and the permanent `[i/n] Synced: <file>` replaces it; a
+watch event shows `Uploading: <file>`, then `Uploading database to <path>...`,
+and the final `[HH:MM:SS] [./target/classes] Synced: <file>` overwrites both.
+A folder that needs no upload shows its direct children (local and remote) on
+the transient line, so a folder emptied by `rm *` is visible without growing
+the log; `-v` keeps that listing as permanent lines. Transient lines longer
+than the terminal line are shortened in the middle.
 
-`-v/--verbose` adds permanent per-file detail (found/up-to-date messages, each
-synced file, watch events) on top of the mode above.
+`-v/--verbose` adds permanent detail that is too chatty for a normal log: the
+number of local files found, the direct-children listing of up-to-date folders,
+up-to-date/no-change messages, watch events and database paths.
 
 ### Lightweight Sync Modes
 

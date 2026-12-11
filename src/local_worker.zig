@@ -120,7 +120,7 @@ pub const LocalCopyWorker = struct {
                     }
 
                     if (!skip) {
-                        try self.copyFile(source.local_dir, entry.path, false);
+                        try self.copyFile(source.local_dir, entry.path);
                         copied += 1;
                     }
                     try self.checksum_db.put(entry.path, hash, mtime, stat.size);
@@ -152,7 +152,7 @@ pub const LocalCopyWorker = struct {
         return true;
     }
 
-    pub fn copyFile(self: *LocalCopyWorker, source_dir: []const u8, rel_path: []const u8, announce: bool) !void {
+    pub fn copyFile(self: *LocalCopyWorker, source_dir: []const u8, rel_path: []const u8) !void {
         const full_source = try std.fs.path.join(self.allocator, &[_][]const u8{ source_dir, rel_path });
         defer self.allocator.free(full_source);
 
@@ -164,14 +164,15 @@ pub const LocalCopyWorker = struct {
             try std.Io.Dir.cwd().createDirPath(self.io, parent);
         }
 
+        // Transient progress; the permanent line below is what the log keeps.
+        console.temp("[{s}] Copying: {s}", .{ self.lw_config.dest_dir, rel_path });
+
         // Copy file
         try std.Io.Dir.cwd().copyFile(full_source, std.Io.Dir.cwd(), full_dest, self.io, .{});
-        if (announce) {
-            // Watch mode: one permanent line per copied file.
-            console.linec(.yellow, "[{s}] Copied: {s}", .{ self.lw_config.dest_dir, rel_path });
-        } else {
-            console.temp("[{s}] Copying: {s}", .{ self.lw_config.dest_dir, rel_path });
-        }
+
+        // Initial copy and watch mode both end with one permanent line per
+        // copied file.
+        console.linec(.yellow, "[{s}] Copied: {s}", .{ self.lw_config.dest_dir, rel_path });
     }
 };
 
@@ -293,7 +294,7 @@ pub fn watchLocalCopyThread(lw: *LocalCopyWorker) void {
                     }
 
                     if (!skip) {
-                        lw.copyFile(ss.source.local_dir, rel_path, true) catch |err| {
+                        lw.copyFile(ss.source.local_dir, rel_path) catch |err| {
                             console.err("Error copying {s}: {s}", .{ rel_path, @errorName(err) });
                         };
                     }

@@ -68,7 +68,8 @@ pub const Console = struct {
     color_enabled: bool = false,
     interactive: bool = false,
     timestamps: bool = true,
-    /// `-v`: permanent per-file detail instead of transient progress.
+    /// `-v`: extra permanent detail (scanner counts, up-to-date and
+    /// watch-event messages) on top of the per-file final lines.
     verbose: bool = false,
 
     mutex: std.Io.Mutex = .init,
@@ -107,7 +108,7 @@ pub const Console = struct {
     }
 
     /// Progress in interactive mode, a permanent line with `-v`, and nothing
-    /// in compact mode. This is what per-file messages use.
+    /// in compact mode. Use it for current work that should not grow the log.
     pub fn note(self: *Console, comptime fmt: []const u8, args: anytype) void {
         if (self.verbose) {
             self.line(fmt, args);

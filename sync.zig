@@ -186,7 +186,8 @@ pub fn main(init: std.process.Init) !void {
     var any_changes = false;
     for (config.folders) |*folder| {
         // Interactive: the header is a transient line that the folder's final
-        // summary overwrites. Compact mode gets only that summary.
+        // summary overwrites. Compact mode gets only that summary (plus, when
+        // nothing changed, the direct-children report printed by the sync).
         console.temp("=== Initializing folder: {s} ===", .{folder.local_dir});
 
         // A missing local directory is created instead of aborting the whole
@@ -256,8 +257,8 @@ pub fn main(init: std.process.Init) !void {
             console.detail("Skipping database (no_db mode enabled).", .{});
         }
 
-        // Perform initial sync with timing. The summary is the one permanent
-        // line per folder, in both modes.
+        // Perform initial sync with timing. It prints one permanent line per
+        // uploaded file; the summary below closes the folder in both modes.
         const t0 = std.Io.Timestamp.now(init.io, .boot);
         const synced_files = try ssh_worker.performInitialSync(allocator, init.io, init.minimal.environ, &config, folder, &ssh, &remote_db, db_path);
         any_changes = any_changes or (synced_files > 0);

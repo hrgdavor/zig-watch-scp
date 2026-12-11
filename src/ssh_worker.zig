@@ -12,6 +12,7 @@ pub const Watcher = @import("watcher.zig").Watcher;
 const checksum_db = @import("checksum_db.zig");
 const ansi = @import("ansi.zig");
 const console = @import("console.zig");
+const folder_listing = @import("folder_listing.zig");
 
 pub var ssh_mutex = std.Io.Mutex.init;
 
@@ -73,6 +74,14 @@ pub fn performInitialSync(
                 .{folder.local_dir},
             );
         }
+        // A database can claim the folder is in sync while the files are gone:
+        // `rm *` / `del *` do not match dotfiles, so a `.scpdb` survives a
+        // "delete everything" and the next runs find nothing to upload. Show
+        // what both sides actually contain, one level deep, and warn when a
+        // side holds nothing but hidden entries.
+        if (!folder.no_db and !folder.single_file and remote_db.entries.count() > 0) {
+            reportUnchangedFolder(allocator, io, folder, ssh, remote_db, remote_db_path);
+        }
         if (pruned > 0 and !config.dry_run and !folder.no_db) {
             saveDatabaseLocked(allocator, io, config, folder, remote_db, ssh, remote_db_path, config.verbose) catch |err| {
                 console.warn("Warning: could not persist pruned database: {s}", .{@errorName(err)});
@@ -118,7 +127,9 @@ pub fn performInitialSync(
             };
             try remote_db.put(entry.path, entry.checksum, entry.mtime, entry.size);
             transferred += 1;
-            console.detail("[{d}/{d}] Synced: {s}", .{ i, changed_files.items.len, entry.path });
+            // The transient "Syncing" line above disappears; this final line
+            // is what the log keeps, one yellow line per uploaded file.
+            console.linec(.yellow, "[{d}/{d}] Synced: {s}", .{ i, changed_files.items.len, entry.path });
 
             if (!folder.no_db) {
                 const now = std.Io.Timestamp.now(io, .boot).nanoseconds;
@@ -227,6 +238,131 @@ pub fn performInitialSync(
     try performVersionFileUpload(allocator, io, config, folder, ssh);
 
     return transferred;
+}
+
+/// Print the direct children of both sides of an up-to-date folder, and warn
+/// when a side holds nothing but hidden entries.
+///
+/// The motivating mistake: `rm *` / `del *` never match dotfiles, so a
+/// `.scpdb` survives "delete everything in this folder". The database keeps
+/// listing the files, the scan finds no difference, and the run silently does
+/// nothing. The listing makes the gap visible; the warning explains it and
+/// names the database that has to go before a full re-upload happens.
+fn reportUnchangedFolder(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    folder: *const Folder,
+    ssh: *SshSession,
+    remote_db: *const ChecksumDb,
+    remote_db_path: []const u8,
+) void {
+    var local_entries = collectLocalEntries(allocator, io, folder.local_dir) catch |err| {
+        console.warn(
+            "Warning: [{s}] cannot list the folder to confirm its files are present: {s}",
+            .{ folder.local_dir, @errorName(err) },
+        );
+        return;
+    };
+    defer freeEntries(allocator, &local_entries);
+
+    const local_listing = folder_listing.render(allocator, local_entries.items) catch return;
+    defer allocator.free(local_listing);
+
+    // The listing is diagnostic: transient while the run is in progress, and
+    // permanent only with `-v`. A warning below is always permanent.
+    console.note(
+        "[{s}] Nothing to sync ({} file(s) in the database); direct children of both sides:",
+        .{ folder.local_dir, remote_db.entries.count() },
+    );
+    console.note("[{s}]   local: {s}", .{ folder.local_dir, local_listing });
+
+    var remote_entries: []const SshSession.RemoteDirEntry = &[_]SshSession.RemoteDirEntry{};
+    var remote_ok = false;
+    if (ssh.listRemoteDir(allocator, folder.remote_dir)) |entries| {
+        remote_entries = entries;
+        remote_ok = true;
+    } else |err| {
+        console.warn(
+            "Warning: [{s}] cannot list the remote folder {s} ({s}); the sync cannot confirm its files are present.",
+            .{ folder.local_dir, folder.remote_dir, @errorName(err) },
+        );
+    }
+    defer SshSession.freeRemoteDirEntries(allocator, remote_entries);
+
+    // Borrow the remote names; `remote_entries` outlives the list.
+    var remote_list = std.ArrayList(folder_listing.Entry).empty;
+    defer remote_list.deinit(allocator);
+    for (remote_entries) |entry| {
+        remote_list.append(allocator, .{ .name = entry.name, .is_dir = entry.is_dir }) catch break;
+    }
+
+    if (remote_ok) {
+        if (folder_listing.render(allocator, remote_list.items)) |remote_listing| {
+            defer allocator.free(remote_listing);
+            console.note("[{s}]   remote ({s}): {s}", .{ folder.local_dir, folder.remote_dir, remote_listing });
+        } else |_| {}
+    }
+
+    if (!folder_listing.hasVisibleEntry(local_entries.items)) {
+        if (local_entries.items.len == 0) {
+            console.warn(
+                "Warning: [{s}] the local folder is empty; files that should be here may be missing.",
+                .{folder.local_dir},
+            );
+        } else {
+            console.warn(
+                "Warning: [{s}] the local folder has no visible files or folders (only hidden entries); files that should be here may be missing.",
+                .{folder.local_dir},
+            );
+        }
+    }
+
+    if (remote_ok and !folder_listing.hasVisibleEntry(remote_list.items)) {
+        if (remote_list.items.len == 0) {
+            console.warn(
+                "Warning: [{s}] the remote folder {s} is empty; files that should be there may be missing.",
+                .{ folder.local_dir, folder.remote_dir },
+            );
+        } else {
+            console.warn(
+                "Warning: [{s}] the remote folder {s} has no visible files or folders (only hidden entries); files that should be there may be missing.",
+                .{ folder.local_dir, folder.remote_dir },
+            );
+        }
+        console.warn(
+            "Warning: [{s}] {s} still lists {} file(s), so deleted files are not uploaded again;" ++
+                " delete it to force a full re-sync.",
+            .{ folder.local_dir, remote_db_path, remote_db.entries.count() },
+        );
+    }
+}
+
+/// Entries directly inside `dir_path` (no recursion), names owned by the
+/// caller; free with `freeEntries`.
+fn collectLocalEntries(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+) !std.ArrayList(folder_listing.Entry) {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+
+    var entries = std.ArrayList(folder_listing.Entry).empty;
+    errdefer freeEntries(allocator, &entries);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        try entries.append(allocator, .{
+            .name = try allocator.dupe(u8, entry.name),
+            .is_dir = entry.kind == .directory,
+        });
+    }
+    return entries;
+}
+
+fn freeEntries(allocator: std.mem.Allocator, entries: *std.ArrayList(folder_listing.Entry)) void {
+    for (entries.items) |entry| allocator.free(entry.name);
+    entries.deinit(allocator);
 }
 
 pub fn performCleanup(
@@ -369,7 +505,9 @@ pub fn uploadWorker(ctx: *WorkContext) void {
         const total = ctx.total;
         ctx.mutex.unlock(ctx.io);
 
-        console.detail("[{d}/{d}] Synced: {s}", .{ completed, total, entry.path });
+        // Permanent per-file line: the transient "Syncing" progress above must
+        // not be the only record of what was uploaded.
+        console.linec(.yellow, "[{d}/{d}] Synced: {s}", .{ completed, total, entry.path });
     }
 }
 

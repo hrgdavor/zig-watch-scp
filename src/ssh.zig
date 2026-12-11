@@ -645,6 +645,78 @@ pub const SshSession = struct {
         return try files.toOwnedSlice(allocator);
     }
 
+    pub const RemoteDirEntry = struct {
+        name: []const u8,
+        is_dir: bool,
+    };
+
+    /// List the entries directly inside a remote directory (no recursion).
+    ///
+    /// A synchronization that found nothing to upload uses this to show what
+    /// the server folder actually contains. Names are owned by the caller;
+    /// free the result with `freeRemoteDirEntries`.
+    pub fn listRemoteDir(
+        self: *SshSession,
+        allocator: std.mem.Allocator,
+        remote_path: []const u8,
+    ) ![]const RemoteDirEntry {
+        const sftp = try self.getSftp();
+
+        var entries = std.ArrayList(RemoteDirEntry).empty;
+        errdefer {
+            for (entries.items) |entry| allocator.free(entry.name);
+            entries.deinit(allocator);
+        }
+
+        const dir_z = try allocator.dupeSentinel(u8, remote_path, 0);
+        defer allocator.free(dir_z);
+
+        const handle = c.libssh2_sftp_open_ex(
+            sftp,
+            dir_z.ptr,
+            @intCast(remote_path.len),
+            0,
+            0,
+            c.LIBSSH2_SFTP_OPENDIR,
+        ) orelse return error.RemoteDirOpenFailed;
+        defer _ = c.libssh2_sftp_close(handle);
+
+        var buffer: [512]u8 = undefined;
+        var attrs: c.LIBSSH2_SFTP_ATTRIBUTES = undefined;
+
+        while (true) {
+            const res = c.libssh2_sftp_readdir_ex(
+                handle,
+                &buffer,
+                buffer.len,
+                null,
+                0,
+                &attrs,
+            );
+            if (res <= 0) break;
+
+            const name = buffer[0..@intCast(res)];
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+
+            const is_dir = (attrs.flags & c.LIBSSH2_SFTP_ATTR_PERMISSIONS) != 0 and
+                (attrs.permissions & c.LIBSSH2_SFTP_S_IFDIR) != 0;
+            try entries.append(allocator, .{
+                .name = try allocator.dupe(u8, name),
+                .is_dir = is_dir,
+            });
+        }
+
+        return entries.toOwnedSlice(allocator);
+    }
+
+    pub fn freeRemoteDirEntries(
+        allocator: std.mem.Allocator,
+        entries: []const RemoteDirEntry,
+    ) void {
+        for (entries) |entry| allocator.free(entry.name);
+        allocator.free(@constCast(entries));
+    }
+
     /// Remove a remote file
     pub fn removeRemoteFile(self: *SshSession, remote_path: []const u8) !void {
         const sftp = try self.getSftp();
