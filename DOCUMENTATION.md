@@ -242,6 +242,12 @@ database.
 A missing `local_dir` is created before the sync instead of aborting the run, so
 build-output folders can be listed before they exist. Files deleted locally are
 dropped from the database on the next run (no `--cleanup` needed for that).
+Their remote copies are not touched unless `cleanup=true` / `--cleanup` is on;
+with cleanup on, those orphans are removed even when the folder has nothing new
+to upload (a folder whose local tree only shrank, or whose changes were moved
+to another folder, is otherwise reported "up to date" and skipped). An empty
+local folder never triggers cleanup: it says nothing about the server, so the
+remote folder is left untouched.
 
 When a database is present and nothing needs uploading, the run shows the direct
 children (one directory level) of both `local_dir` and `remote_dir` on the
@@ -668,6 +674,9 @@ Supported in `includes` and `excludes`:
 2. **Initial Cleanup** (if `--cleanup`):
    - Lists all remote files matching patterns
    - Removes remote files missing locally
+   - Also runs for a folder with nothing to upload, so files deleted or moved
+     locally are cleaned up even when the folder is otherwise "up to date";
+     an empty local folder skips it instead of wiping the remote folder
 
 3. **Watch Mode** (if `-w`):
    - Spawns nightwatch watcher threads per folder pair

@@ -87,6 +87,14 @@ pub fn performInitialSync(
                 console.warn("Warning: could not persist pruned database: {s}", .{@errorName(err)});
             };
         }
+        // Nothing to upload does not mean nothing to clean up. Files deleted
+        // or moved locally (a build output relocated to another folder, say)
+        // leave orphans on the server even when every remaining file is
+        // unchanged; cleanup used to run only after an upload, so such
+        // orphans survived every "Folder is up to date" run. The empty-local
+        // guard inside `runCleanup` keeps an empty tree from wiping the
+        // server, mirroring the prune guard above.
+        try runCleanup(allocator, config, folder, ssh, &scanner, db_rels);
         console.detail("[{s}] Folder is up to date.", .{folder.local_dir});
         return 0;
     }
@@ -214,14 +222,7 @@ pub fn performInitialSync(
     }
 
     // Initial Cleanup if requested
-    if (config.cleanup) {
-        var local_paths = std.StringHashMap(void).init(allocator);
-        defer local_paths.deinit();
-        for (scanner.files.items) |entry| {
-            try local_paths.put(entry.path, {});
-        }
-        try performCleanup(allocator, config, folder, ssh, &local_paths, db_rels);
-    }
+    try runCleanup(allocator, config, folder, ssh, &scanner, db_rels);
 
     if (config.exec_cmd) |cmd| {
         if (config.dry_run) {
@@ -413,6 +414,36 @@ pub fn performCleanup(
     } else {
         console.detail("Cleanup: No orphaned files found.", .{});
     }
+}
+
+/// Run the cleanup pass when `--cleanup` is on, using the current scan as the
+/// local set: every remote file matching the folder's patterns but missing
+/// here is an orphan. An empty local tree opts out, mirroring the prune guard
+/// in `performInitialSync`: an empty folder says nothing about the server (a
+/// build folder that is not populated yet, a mistyped working directory) and
+/// must not wipe a good remote folder.
+fn runCleanup(
+    allocator: std.mem.Allocator,
+    config: *const Config,
+    folder: *const Folder,
+    ssh: *SshSession,
+    scanner: *const Scanner,
+    db_rels: []const []const u8,
+) !void {
+    if (!config.cleanup) return;
+    if (scanner.files.items.len == 0) {
+        console.detail(
+            "[{s}] Cleanup skipped: the local folder is empty; remote files are left untouched.",
+            .{folder.local_dir},
+        );
+        return;
+    }
+    var local_paths = std.StringHashMap(void).init(allocator);
+    defer local_paths.deinit();
+    for (scanner.files.items) |entry| {
+        try local_paths.put(entry.path, {});
+    }
+    try performCleanup(allocator, config, folder, ssh, &local_paths, db_rels);
 }
 
 pub const WorkContext = struct {
