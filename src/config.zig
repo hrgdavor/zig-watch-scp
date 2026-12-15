@@ -95,7 +95,7 @@ pub const Config = struct {
 
     /// Parse command-line arguments collected by the caller (skip argv[0]).
     /// Supports flags: -c/--config, -x/--compress, --simple-log, --cleanup,
-    ///   --watch-delay <ms>, --exec <cmd>, -h/--help
+    ///   --dry-run, --watch-delay <ms>, --exec <cmd>, -h/--help
     /// Subcommands: get <remote> <local>  |  put <local> <remote>  |  create <folder>
     pub fn parseArgs(arena_allocator: std.mem.Allocator, init: std.process.Init, raw_args: []const []const u8) !Config {
         var create_folder: ?[]const u8 = null;
@@ -427,6 +427,7 @@ pub const Config = struct {
             \\      --simple-log          Suppress per-file upload progress lines
             \\  -v, --verbose             Permanent per-file detail in the log
             \\      --cleanup             Remove remote files not present locally
+            \\      --dry-run             Show what would change without making changes
             \\      --watch-delay <ms>    Delay before syncing after change (default: 200)
             \\      --exec <cmd>          Remote command to run after sync
             \\      --var NAME=value      Define ${{NAME}} for this run (repeatable)

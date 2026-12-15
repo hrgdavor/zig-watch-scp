@@ -120,6 +120,84 @@ test "config: parse text_extensions, include, and exclude" {
     try std.testing.expectEqualStrings("/remote-file", cfg.folders[1].remote_dir);
 }
 
+test "config: dry_run key enables dry-run mode" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const file_content =
+        \\dry_run = true
+        \\
+        \\[folder]
+        \\local_dir = ./local
+        \\remote_dir = /remote
+    ;
+
+    const tmp_file_path = "test_dry_run.conf";
+    const file = try std.Io.Dir.cwd().createFile(io, tmp_file_path, .{});
+    try file.writeStreamingAll(io, file_content);
+    file.close(io);
+    defer std.Io.Dir.cwd().deleteFile(io, tmp_file_path) catch {};
+
+    var cfg = Config{
+        .host = try allocator.dupe(u8, "127.0.0.1"),
+        .username = try allocator.dupe(u8, "test"),
+        .password = try allocator.dupe(u8, ""),
+        .key_path = try allocator.dupe(u8, ""),
+        .passphrase = try allocator.dupe(u8, ""),
+        .parallel_threads = 4,
+        .watch_delay_ms = 200,
+        .compress = false,
+        .simple_log = false,
+        .cleanup = false,
+        .dry_run = false,
+        .watch = false,
+        .verbose = false,
+        .color = false,
+        .file_mode = 0o644,
+        .dir_mode = 0o755,
+        .version_from = null,
+        .version_to = null,
+        .version_name = null,
+        .text_extensions = try allocator.alloc([]const u8, 0),
+        .folders = try allocator.alloc(config.Folder, 0),
+        .local_copy_workers = try allocator.alloc(config.LocalCopyWorkerConfig, 0),
+        .exec_cmd = null,
+        .create_folder = null,
+        .create_includes = try allocator.alloc([]const u8, 0),
+        .create_excludes = try allocator.alloc([]const u8, 0),
+        .get_file = null,
+        .put_file = null,
+    };
+    defer {
+        allocator.free(cfg.host);
+        allocator.free(cfg.username);
+        allocator.free(cfg.password);
+        allocator.free(cfg.key_path);
+        allocator.free(cfg.passphrase);
+        allocator.free(cfg.text_extensions);
+        for (cfg.folders) |f| {
+            allocator.free(f.scpdb);
+            allocator.free(f.local_dir);
+            allocator.free(f.remote_dir);
+            for (f.include_patterns) |p| allocator.free(p);
+            allocator.free(f.include_patterns);
+            for (f.exclude_patterns) |p| allocator.free(p);
+            allocator.free(f.exclude_patterns);
+        }
+        allocator.free(cfg.folders);
+        allocator.free(cfg.local_copy_workers);
+        allocator.free(cfg.create_includes);
+        allocator.free(cfg.create_excludes);
+    }
+
+    var cli_vars = std.StringHashMap([]const u8).init(allocator);
+    defer cli_vars.deinit();
+
+    try config.Config.parseIntoConfig(allocator, io, std.testing.environ, cli_vars, &cfg, tmp_file_path);
+
+    try std.testing.expect(cfg.dry_run);
+}
+
 fn baseConfig(allocator: std.mem.Allocator) !Config {
     return Config{
         .host = try allocator.dupe(u8, ""),

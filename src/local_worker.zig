@@ -74,8 +74,12 @@ pub const LocalCopyWorker = struct {
         const started = std.Io.Timestamp.now(self.io, .boot);
         console.temp("Local copy: initial sync to {s}", .{self.lw_config.dest_dir});
 
-        // Ensure destination exists
-        try std.Io.Dir.cwd().createDirPath(self.io, self.lw_config.dest_dir);
+        // Ensure destination exists; a dry run leaves it untouched.
+        if (self.config.dry_run) {
+            console.note("Local copy: dry run; destination {s} is left untouched.", .{self.lw_config.dest_dir});
+        } else {
+            try std.Io.Dir.cwd().createDirPath(self.io, self.lw_config.dest_dir);
+        }
 
         var copied: usize = 0;
 
@@ -120,22 +124,32 @@ pub const LocalCopyWorker = struct {
                     }
 
                     if (!skip) {
-                        try self.copyFile(source.local_dir, entry.path);
+                        if (self.config.dry_run) {
+                            console.linec(.yellow, "[{s}] Dry-run: Would copy: {s}", .{ self.lw_config.dest_dir, entry.path });
+                        } else {
+                            try self.copyFile(source.local_dir, entry.path);
+                        }
                         copied += 1;
                     }
-                    try self.checksum_db.put(entry.path, hash, mtime, stat.size);
+                    // A dry run records nothing: a touched in-memory database
+                    // would make later watch events look already synced.
+                    if (!self.config.dry_run) try self.checksum_db.put(entry.path, hash, mtime, stat.size);
                 }
             }
         }
 
         // One permanent summary line per worker, mirroring a folder's
         // "Initial sync completed" line.
-        const elapsed_ns = started.durationTo(std.Io.Timestamp.now(self.io, .boot)).nanoseconds;
-        const seconds = @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / @as(f64, @floatFromInt(std.time.ns_per_s));
-        console.line(
-            "Local copy completed in {d:.2} seconds ({} file(s) copied) to {s}.",
-            .{ seconds, copied, self.lw_config.dest_dir },
-        );
+        if (self.config.dry_run) {
+            console.line("Dry-run: {d} file(s) would be copied to {s}.", .{ copied, self.lw_config.dest_dir });
+        } else {
+            const elapsed_ns = started.durationTo(std.Io.Timestamp.now(self.io, .boot)).nanoseconds;
+            const seconds = @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / @as(f64, @floatFromInt(std.time.ns_per_s));
+            console.line(
+                "Local copy completed in {d:.2} seconds ({} file(s) copied) to {s}.",
+                .{ seconds, copied, self.lw_config.dest_dir },
+            );
+        }
     }
 
     pub fn shouldCopyFile(self: *LocalCopyWorker, rel_path: []const u8, source: *const LocalSource) bool {
@@ -255,9 +269,13 @@ pub fn watchLocalCopyThread(lw: *LocalCopyWorker) void {
                     if (stat.kind == .directory) {
                         const full_dest = std.fs.path.join(allocator, &[_][]const u8{ lw.lw_config.dest_dir, rel_path }) catch break;
                         defer allocator.free(full_dest);
-                        std.Io.Dir.cwd().createDirPath(lw.io, full_dest) catch |err| {
-                            console.err("Error creating directory {s}: {s}", .{ full_dest, @errorName(err) });
-                        };
+                        if (config.dry_run) {
+                            console.line("[{s}] Dry-run: Would create directory: {s}", .{ lw.lw_config.dest_dir, rel_path });
+                        } else {
+                            std.Io.Dir.cwd().createDirPath(lw.io, full_dest) catch |err| {
+                                console.err("Error creating directory {s}: {s}", .{ full_dest, @errorName(err) });
+                            };
+                        }
                         break;
                     }
 
@@ -294,11 +312,15 @@ pub fn watchLocalCopyThread(lw: *LocalCopyWorker) void {
                     }
 
                     if (!skip) {
-                        lw.copyFile(ss.source.local_dir, rel_path) catch |err| {
-                            console.err("Error copying {s}: {s}", .{ rel_path, @errorName(err) });
-                        };
+                        if (config.dry_run) {
+                            console.line("[{s}] Dry-run: Would copy: {s}", .{ lw.lw_config.dest_dir, rel_path });
+                        } else {
+                            lw.copyFile(ss.source.local_dir, rel_path) catch |err| {
+                                console.err("Error copying {s}: {s}", .{ rel_path, @errorName(err) });
+                            };
+                        }
                     }
-                    lw.checksum_db.put(rel_path, hash, mtime, stat.size) catch {};
+                    if (!config.dry_run) lw.checksum_db.put(rel_path, hash, mtime, stat.size) catch {};
                     break;
                 }
             }

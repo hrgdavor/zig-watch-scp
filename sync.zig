@@ -146,6 +146,10 @@ pub fn main(init: std.process.Init) !void {
     if (config.get_file) |gf| {
         const remote_path = gf[0];
         const local_path = gf[1];
+        if (config.dry_run) {
+            console.line("Dry-run: Would download {s} to {s}", .{ remote_path, local_path });
+            return;
+        }
         console.line("Downloading {s} to {s}...", .{ remote_path, local_path });
         try ssh.downloadFile(remote_path, local_path);
         console.line("Downloaded successfully.", .{});
@@ -155,6 +159,11 @@ pub fn main(init: std.process.Init) !void {
     if (config.put_file) |pf| {
         const local_path = pf[0];
         const remote_path = pf[1];
+
+        if (config.dry_run) {
+            console.line("Dry-run: Would upload {s} to {s}", .{ local_path, remote_path });
+            return;
+        }
 
         // Ensure remote directory exists
         if (std.mem.lastIndexOfScalar(u8, remote_path, '/')) |last_slash| {
@@ -193,7 +202,7 @@ pub fn main(init: std.process.Init) !void {
         // A missing local directory is created instead of aborting the whole
         // run; build output folders (target/classes, dist, ...) regularly do
         // not exist yet on a fresh checkout.
-        if (!ensureLocalDir(init.io, folder.local_dir)) continue;
+        if (!ensureLocalDir(init.io, folder.local_dir, config.dry_run)) continue;
 
         // Setup DB path and load database. `db_loc.resolve` is the single
         // source of truth: the same value is used to save the database later.
@@ -262,15 +271,21 @@ pub fn main(init: std.process.Init) !void {
         const t0 = std.Io.Timestamp.now(init.io, .boot);
         const synced_files = try ssh_worker.performInitialSync(allocator, init.io, init.minimal.environ, &config, folder, &ssh, &remote_db, db_path);
         any_changes = any_changes or (synced_files > 0);
-        const elapsed_ns = t0.durationTo(std.Io.Timestamp.now(init.io, .boot)).nanoseconds;
-        const sync_seconds = @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / @as(f64, @floatFromInt(std.time.ns_per_s));
-        // Sub-second runs would otherwise report a meaningless rate; their
-        // throughput is measured against one second.
-        const files_per_second: u64 = @intFromFloat(@as(f64, @floatFromInt(synced_files)) / @max(sync_seconds, 1.0));
-        console.line(
-            "Initial sync completed in {d:.2} seconds {d} file/s for {s}.",
-            .{ sync_seconds, files_per_second, folder.local_dir },
-        );
+        if (config.dry_run) {
+            // A dry run uploads nothing, so a throughput rate would be
+            // meaningless; report the would-be count instead.
+            console.line("Dry-run: {d} file(s) would sync for {s}.", .{ synced_files, folder.local_dir });
+        } else {
+            const elapsed_ns = t0.durationTo(std.Io.Timestamp.now(init.io, .boot)).nanoseconds;
+            const sync_seconds = @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / @as(f64, @floatFromInt(std.time.ns_per_s));
+            // Sub-second runs would otherwise report a meaningless rate; their
+            // throughput is measured against one second.
+            const files_per_second: u64 = @intFromFloat(@as(f64, @floatFromInt(synced_files)) / @max(sync_seconds, 1.0));
+            console.line(
+                "Initial sync completed in {d:.2} seconds {d} file/s for {s}.",
+                .{ sync_seconds, files_per_second, folder.local_dir },
+            );
+        }
 
         // Initialize watcher
         var watcher_inst = try ssh_worker.Watcher.init(allocator, init.io, folder.local_dir, .{
@@ -327,9 +342,16 @@ pub fn main(init: std.process.Init) !void {
 /// Make sure a folder's local directory exists. A missing directory is created
 /// (build output folders often do not exist yet); a path that cannot be used is
 /// reported and the folder is skipped instead of aborting the whole run.
-fn ensureLocalDir(io: std.Io, dir: []const u8) bool {
+fn ensureLocalDir(io: std.Io, dir: []const u8, dry_run: bool) bool {
     const stat = std.Io.Dir.cwd().statFile(io, dir, .{}) catch |err| switch (err) {
         error.FileNotFound => {
+            if (dry_run) {
+                // A dry run changes nothing: report the missing directory
+                // instead of creating it, and skip the folder like any other
+                // unusable path.
+                console.note("[{s}] Local directory does not exist; would create it (dry run: skipped).", .{dir});
+                return false;
+            }
             console.note("[{s}] Local directory does not exist; creating it.", .{dir});
             std.Io.Dir.cwd().createDirPath(io, dir) catch |create_err| {
                 console.warn(
@@ -404,6 +426,10 @@ fn validateDatabaseTargets(allocator: std.mem.Allocator, config: *const Config) 
 }
 
 fn handleCreateDb(allocator: std.mem.Allocator, io: anytype, config: *const Config, folder_path: []const u8) !void {
+    if (config.dry_run) {
+        console.line("Dry-run: Would create .scpdb for: {s} (nothing written).", .{folder_path});
+        return;
+    }
     console.line("Creating .scpdb for: {s}", .{folder_path});
 
     var temp_folder = @import("src/config.zig").Folder{

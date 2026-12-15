@@ -97,24 +97,24 @@ sync -c sync.conf
 
 ### Command Line Options
 
-| Flag                         | Description                                                   |
-| ---------------------------- | ------------------------------------------------------------- |
-| `-c, --config <path>`        | Path to config file — use `-c -` to read from **stdin**       |
-| `-w, --watch`                | Enable watch mode (continuous monitoring)                     |
-| `-x, --compress`             | Enable SSH compression                                        |
-| `--color`                    | Force ANSI color output even when stdout is not a terminal    |
-| `--no-color`                 | Disable color output                                          |
-| `--simple-log`               | Suppress per-file upload progress lines                       |
-| `-v, --verbose`              | Extra permanent detail (counts, up-to-date, watch events)     |
-| `--cleanup`                  | Remove remote files not present locally                       |
-| `--dry-run`                  | Show what would be synced/removed without making changes      |
-| `--watch-delay <ms>`         | Override watch debounce delay                                 |
-| `--exec <cmd>`               | Remote command to run after each sync                         |
-| `--check <hash\|mtime_size>` | Change detection: `hash` (default) or `mtime_size`            |
-| `--no-db`                    | Disable checksum database on remote server                    |
-| `--var VARNAME=value`        | Set a config variable (repeatable, highest priority)          |
-| `-D VARNAME=value`           | Short form of `--var`                                         |
-| `-h, --help`                 | Show help message                                             |
+| Flag                         | Description                                                                             |
+| ---------------------------- | --------------------------------------------------------------------------------------- |
+| `-c, --config <path>`        | Path to config file — use `-c -` to read from **stdin**                                 |
+| `-w, --watch`                | Enable watch mode (continuous monitoring)                                               |
+| `-x, --compress`             | Enable SSH compression                                                                  |
+| `--color`                    | Force ANSI color output even when stdout is not a terminal                              |
+| `--no-color`                 | Disable color output                                                                    |
+| `--simple-log`               | Suppress per-file upload progress lines                                                 |
+| `-v, --verbose`              | Extra permanent detail (counts, up-to-date, watch events)                               |
+| `--cleanup`                  | Remove remote files not present locally                                                 |
+| `--dry-run`                  | Show what would change (uploads, cleanup, local copies, get/put) without making changes |
+| `--watch-delay <ms>`         | Override watch debounce delay                                                           |
+| `--exec <cmd>`               | Remote command to run after each sync                                                   |
+| `--check <hash\|mtime_size>` | Change detection: `hash` (default) or `mtime_size`                                      |
+| `--no-db`                    | Disable checksum database on remote server                                              |
+| `--var VARNAME=value`        | Set a config variable (repeatable, highest priority)                                    |
+| `-D VARNAME=value`           | Short form of `--var`                                                                   |
+| `-h, --help`                 | Show help message                                                                       |
 
 **Examples:**
 ```sh
